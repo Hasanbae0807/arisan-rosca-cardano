@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Arisan ROSCA — Cardano</title>
+<style>
+body{font-family:system-ui,sans-serif;max-width:760px;margin:2rem auto;padding:0 1rem;line-height:1.55;color:#17202a}
+code{background:#eef2f5;padding:.1em .35em;border-radius:4px}
+.card{border:1px solid #d5dde3;border-radius:10px;padding:1rem 1.2rem;margin:1rem 0}
+input{width:100%;padding:.55rem;border:1px solid #b9c4cc;border-radius:6px}
+button{padding:.55rem 1rem;border:0;border-radius:6px;background:#0b6e4f;color:#fff;cursor:pointer}
+pre{white-space:pre-wrap;word-break:break-all;background:#0f1720;color:#d7f0e2;padding:1rem;border-radius:8px}
+</style>
+</head>
+<body>
+<h1>Arisan ROSCA on Cardano</h1>
+<p>A rotating savings and credit association enforced by an Aiken validator:
+members contribute the same amount each round, and the pool rotates to one
+member per round until everyone has received it once. No trusted organizer.</p>
+
+<div class="card">
+<h2>Group state (read-only)</h2>
+<p>Paste a group script address (<code>addr_test1…</code> on preprod) to see
+its UTxOs via the public Koios preprod API. Creating groups, contributing,
+and payouts run through the MeshJS CLI in <code>off-chain/</code> — see the
+repository README and <code>DEPLOY-PREPROD.md</code>.</p>
+<input id="addr" placeholder="addr_test1...">
+<p><button id="go">Look up UTxOs</button></p>
+<pre id="out">No lookup yet.</pre>
+</div>
+
+<div class="card">
+<h2>How a round works</h2>
+<ol>
+<li><code>create-group</code> locks the group datum at a per-group script address.</li>
+<li>Each member runs <code>contribute</code> once per round (anyone may cover a defaulter).</li>
+<li>Once everyone has paid, anyone triggers <code>payout</code>; the pool goes to this round's member.</li>
+<li><code>abort</code> is the escape hatch before the first payout if round 0 never fills.</li>
+</ol>
+</div>
+<script>
+document.getElementById('go').onclick = async () => {
+  const addr = document.getElementById('addr').value.trim();
+  const out = document.getElementById('out');
+  if (!addr) { out.textContent = 'Enter a script address first.'; return; }
+  out.textContent = 'Querying Koios preprod…';
+  try {
+    const r = await fetch('https://preprod.koios.rest/api/v1/address_utxos', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({_addresses: [addr]})});
+    const data = await r.json();
+    out.textContent = JSON.stringify(data, null, 2).slice(0, 6000);
+  } catch (e) { out.textContent = 'Lookup failed: ' + e.message; }
+};
+</script>
+</body>
+</html>

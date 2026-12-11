@@ -52,10 +52,13 @@ instead — connection details flow through the root `.env` automatically.
 - ✅ On-chain validator + 14 Aiken unit tests green (`aiken check`).
 - ✅ Off-chain MeshJS bindings + CLI; 3 unit tests green, builds clean.
 - ⏳ Devnet e2e (Yaci) written but not yet run end-to-end; it self-skips
-  when no devnet is configured.
+  when no devnet is configured. Off-chain tests re-verified green
+  12 Dec 2026 (3 passed, integration skipped without devnet).
 - ⏳ Not yet deployed to preprod — no script address / policy ID to list
   yet. The script address is derived per group from its seed UTxO once a
-  group is created.
+  group is created. Exact deploy steps + blockers: `DEPLOY-PREPROD.md`.
+- ✅ `frontend/index.html`: dependency-free read-only group-state page
+  (Koios preprod lookup); writes go through the CLI.
 
 ## Architecture
 
@@ -68,6 +71,8 @@ arisan-rosca/
 ├── devnet/                     # Yaci DevKit local devnet + integration test
 ├── blueprint/                  # CIP-57 Plutus blueprint (plutus.json, built)
 ├── spec/                       # Protocol specification (ROSCA-DESIGN.md)
+├── frontend/                   # Static read-only group-state page
+├── DEPLOY-PREPROD.md           # Preprod deploy steps + honest status
 └── README.md
 ```
 
