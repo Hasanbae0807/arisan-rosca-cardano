@@ -1,7 +1,7 @@
 // Library entry point. Re-exports the framework-agnostic core so the package
 // can be imported from a backend or a frontend:
 //
-//   import { GiftCardContract, getGiftCardValidators } from "arisan-rosca-off-chain";
+//   import { RoscaContract, getBundledValidator } from "arisan-rosca-off-chain";
 //
 // Node-only helpers (reading the blueprint from disk, building a wallet from
 // environment variables) live behind the "arisan-rosca-off-chain/node"

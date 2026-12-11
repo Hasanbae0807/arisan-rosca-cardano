@@ -1,144 +1,117 @@
-import { existsSync } from "node:fs";
-
-import { config as loadDotenv } from "dotenv";
-import { MeshWallet, YaciProvider } from "@meshsdk/core";
+import { MeshWallet, resolvePaymentKeyHash, UTxO } from "@meshsdk/core";
 import { describe, expect, it } from "vitest";
 
-import { GiftCardContract, hasBundledBlueprint } from "./contract.js";
-import { resolveNetwork } from "./node.js";
+import { parseGroupDatum, RoscaContract, SeedUtxo } from "./contract.js";
+import {
+  createProvider,
+  loadEnv,
+  resolveNetwork,
+  topupOnDevnet,
+} from "./node.js";
 
-// End-to-end integration test: a full mint→lock→redeem round-trip against a
-// real local devnet (Yaci DevKit). It is gated so it runs ONLY when a devnet is
-// available and the on-chain blueprint has been built:
-//
-//   • INDEXER_URL — written to ../.env by `just -f test/Justfile dev`, or
-//     exported by the testing component's ephemeral `just test`.
-//   • a bundled blueprint — produced by the on-chain `just build`.
-//
-// Otherwise it skips, so `just test` stays green with no devnet. This file ends
-// in `.test.ts`, so it is excluded from the library build (tsconfig) and never
-// reaches the importable package — only the unit-tested `contract.ts` does.
+// Devnet end-to-end: a full 3-member arisan cycle (create → 3 rounds of
+// contribute ×3 + payout → group closes) against a local Yaci DevKit devnet.
+// Self-skips when no devnet is configured (INDEXER_URL absent), so `just test`
+// stays green without one; `just test-integration` provides the devnet.
+const env = loadEnv();
+const onDevnet = env.ok && env.env.provider.kind === "yaci";
 
-for (const path of ["../.env", ".env.local", ".env"]) {
-  if (existsSync(path)) loadDotenv({ path, override: false });
-}
-
-const indexerUrl = (process.env.INDEXER_URL ?? "").trim();
-const adminUrl = (process.env.YACI_ADMIN_URL ?? "http://localhost:10000").trim();
-const canRun = indexerUrl !== "" && hasBundledBlueprint();
-
-// When set (by the end-to-end CI smoke test), a skip is a failure — but only
-// once a devnet is actually live (INDEXER_URL set). The top-level `just test`
-// also runs this suite standalone with no devnet (blank INDEXER_URL) before the
-// devnet phase; that skip is expected and must stay green. So strict mode fails
-// only when the devnet is up yet the round-trip still can't run (e.g. the
-// on-chain blueprint wasn't bundled) — a real, actionable breakage.
-const requireDevnet = (process.env.CARDANO_INIT_REQUIRE_DEVNET ?? "").trim() !== "";
-
-if (requireDevnet && indexerUrl !== "" && !hasBundledBlueprint()) {
-  describe("GiftCard round-trip on a Yaci devnet", () => {
-    it("must run under CARDANO_INIT_REQUIRE_DEVNET (devnet is live)", () => {
-      throw new Error(
-        "Devnet is live but no bundled blueprint — build the on-chain component first.",
-      );
-    });
-  });
-}
-
-const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
-
-/** Poll `fn` until `ok(result)` or we run out of tries. */
-async function poll<T>(
-  fn: () => Promise<T>,
-  ok: (v: T) => boolean,
-  tries = 60,
-  ms = 1000,
-): Promise<T> {
-  let last!: T;
-  for (let i = 0; i < tries; i++) {
-    last = await fn();
-    if (ok(last)) return last;
-    await wait(ms);
-  }
-  throw new Error("timed out waiting for the devnet to reach the expected state");
-}
-
-/**
- * Wait until a submitted tx is on-chain (its outputs are queryable). The
- * indexer returns 404 for a not-yet-included tx, so tolerate errors and retry.
- */
-async function confirmed(
-  provider: YaciProvider,
+async function waitForUtxo(
+  contract: RoscaContract,
   txHash: string,
-  tries = 60,
-  ms = 1000,
-): Promise<void> {
-  for (let i = 0; i < tries; i++) {
-    try {
-      const utxos = await provider.fetchUTxOs(txHash);
-      if (utxos.length > 0) return;
-    } catch {
-      // not indexed yet — keep waiting
-    }
-    await wait(ms);
+): Promise<UTxO> {
+  for (let attempt = 0; attempt < 60; attempt++) {
+    const utxo = await contract.getGroupUtxo(txHash).catch(() => undefined);
+    if (utxo) return utxo;
+    await new Promise((resolve) => setTimeout(resolve, 2000));
   }
-  throw new Error(`tx ${txHash} was not confirmed on the devnet in time`);
+  throw new Error(`Group UTxO from tx ${txHash} never appeared`);
 }
 
-(canRun ? describe : describe.skip)("GiftCard round-trip on a Yaci devnet", () => {
-  it("mints + locks a gift card, then redeems it", async () => {
-    const provider = new YaciProvider(indexerUrl, adminUrl);
+describe("Arisan ROSCA devnet e2e", () => {
+  it.runIf(onDevnet)(
+    "runs a full 3-member rotation and closes the group",
+    async () => {
+      if (!env.ok) throw new Error("env not ok");
+      const provider = createProvider(env.env.provider);
+      const network = await resolveNetwork(env.env, provider);
 
-    // A fresh throwaway wallet — no seed phrase needed, the devnet faucet funds
-    // it. (brew() returns the mnemonic words; tolerate string or string[].)
-    const brewed = MeshWallet.brew();
-    const words = Array.isArray(brewed) ? brewed : String(brewed).split(" ");
-    const wallet = new MeshWallet({
-      networkId: 0,
-      fetcher: provider,
-      submitter: provider,
-      key: { type: "mnemonic", words },
-    });
-    await wallet.init();
-    const address = await wallet.getChangeAddress();
+      const members = await Promise.all(
+        [0, 1, 2].map(async () => {
+          const wallet = new MeshWallet({
+            networkId: 0,
+            fetcher: provider,
+            submitter: provider,
+            key: { type: "mnemonic", words: MeshWallet.generateMnemonic() },
+          });
+          await wallet.init();
+          const address = await wallet.getChangeAddress();
+          await topupOnDevnet(provider, address, "1000");
+          return {
+            wallet,
+            address,
+            contract: new RoscaContract({ provider, network, wallet }),
+          };
+        }),
+      );
 
-    // Fund from the faucet: a small UTxO usable as collateral + a large one to
-    // spend. NOTE: Yaci's topup amount is in ADA, not lovelace. Wait until both
-    // UTxOs are indexed before building a transaction.
-    await provider.addressTopup(address, "10"); // 10 ADA (collateral)
-    await provider.addressTopup(address, "10000"); // 10,000 ADA (funds)
-    await poll(
-      () => provider.fetchAddressUTxOs(address),
-      (utxos) => utxos.length >= 2,
-    );
+      const contribution = 5_000_000n;
+      const roundLengthMs = 45_000n;
+      const startTimeMs = BigInt(Date.now() - 1000);
+      const { built, seed } = await members[0]!.contract.createGroup({
+        memberAddresses: members.map((m) => m.address),
+        contribution,
+        roundLengthMs,
+        startTimeMs,
+      });
+      await built.sign();
+      await built.submit();
+      let groupTxHash = built.txHash;
+      const groupSeed: SeedUtxo = seed;
 
-    const network = await resolveNetwork(
-      {
-        network: "preview",
-        networkId: 0,
-        provider: { kind: "yaci", url: indexerUrl, adminUrl },
-        mnemonic: words,
-      },
-      provider,
-    );
-    const contract = new GiftCardContract({ provider, network, wallet });
-
-    // Create: mint a unique token and lock 5 ADA at the redeem script address.
-    const create = await contract.createGiftCard("IntegrationGift", {
-      lovelace: 5_000_000n,
-    });
-    await create.sign();
-    await create.submit();
-    await confirmed(provider, create.txHash);
-
-    const giftUtxo = await contract.getGiftCardUtxo(create.txHash);
-    expect(giftUtxo, "the create tx should produce a gift-card UTxO").toBeDefined();
-
-    // Redeem: burn the token and release the locked assets back to the wallet.
-    const redeem = await contract.redeemGiftCard(giftUtxo!);
-    await redeem.sign();
-    await redeem.submit();
-    await confirmed(provider, redeem.txHash);
-    expect(redeem.txHash).toMatch(/^[0-9a-f]{64}$/);
-  }, 180_000);
+      for (let round = 0; round < 3; round++) {
+        // Contributions are only valid inside the round window; wait for it.
+        const roundStart = Number(startTimeMs + BigInt(round) * roundLengthMs);
+        const waitMs = roundStart + 1000 - Date.now();
+        if (waitMs > 0) await new Promise((r) => setTimeout(r, waitMs));
+        for (let memberIndex = 0; memberIndex < 3; memberIndex++) {
+          const member = members[memberIndex]!;
+          const groupUtxo = await waitForUtxo(member.contract, groupTxHash);
+          const tx = await member.contract.contribute({
+            groupUtxo,
+            seed: groupSeed,
+            memberIndex,
+            signerPkh: resolvePaymentKeyHash(member.address),
+          });
+          await tx.sign();
+          await tx.submit();
+          groupTxHash = tx.txHash;
+        }
+        const recipient = members[round]!;
+        const groupUtxo = await waitForUtxo(recipient.contract, groupTxHash);
+        const datum = parseGroupDatum(groupUtxo);
+        expect(datum.currentRound).toBe(round);
+        expect(datum.paid).toEqual([true, true, true]);
+        const tx = await recipient.contract.payout({
+          groupUtxo,
+          seed: groupSeed,
+          recipientAddress: recipient.address,
+        });
+        await tx.sign();
+        await tx.submit();
+        groupTxHash = tx.txHash;
+        if (round < 2) {
+          const next = await waitForUtxo(recipient.contract, groupTxHash);
+          expect(parseGroupDatum(next).currentRound).toBe(round + 1);
+        }
+      }
+      // Final payout closed the group: no group UTxO remains.
+      await new Promise((resolve) => setTimeout(resolve, 4000));
+      const remaining = await members[0]!.contract
+        .getGroupUtxo(groupTxHash)
+        .catch(() => undefined);
+      expect(remaining).toBeUndefined();
+    },
+    600_000,
+  );
 });

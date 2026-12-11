@@ -1,37 +1,33 @@
-import { getBundledValidators, hasBundledBlueprint } from "./contract.js";
-import { createGiftCardContractFromEnv, loadEnv, topupOnDevnet } from "./node.js";
+import { resolvePaymentKeyHash } from "@meshsdk/core";
 
-// Runnable entry point for `just dev` / `npm start` and the `create` / `redeem`
-// commands. It submits real transactions when the blueprint is bundled and the
-// required environment variables are present, and degrades to guidance
-// otherwise. The blueprint is bundled from ../blueprint/plutus.json before this
-// runs (the npm "pre" hooks call scripts/bundle-blueprint.mjs).
+import {
+  getBundledValidator,
+  hasBundledBlueprint,
+  parseGroupDatum,
+  SeedUtxo,
+} from "./contract.js";
+import { createRoscaContractFromEnv, loadEnv, topupOnDevnet } from "./node.js";
+
+// Runnable entry point. Submits real transactions when the blueprint is
+// bundled and the environment is configured; degrades to guidance otherwise.
 //
-//   npm start                       # status: blueprint + env readiness
-//   npx tsx src/cli.ts create <name> <lovelace>
-//   npx tsx src/cli.ts redeem <createTxHash>
+//   npm start                                  # status
+//   npx tsx src/cli.ts create-group <contributionLovelace> <roundMinutes> <memberAddress...>
+//   npx tsx src/cli.ts contribute <seedTxHash> <seedIndex> <groupTxHash> <memberIndex>
+//   npx tsx src/cli.ts payout     <seedTxHash> <seedIndex> <groupTxHash> <recipientAddress>
+//   npx tsx src/cli.ts abort      <seedTxHash> <seedIndex> <groupTxHash> <memberIndex> <memberAddress>
+//   npx tsx src/cli.ts show       <groupTxHash>
 
 function printStatus(): void {
   if (!hasBundledBlueprint()) {
     console.log("No blueprint bundled.");
-    console.log(
-      "Build the on-chain component first:  just -f ../on-chain/Justfile build",
-    );
+    console.log("Build the on-chain component first:  just build-on-chain");
     return;
   }
-
-  const { giftCard, redeem } = getBundledValidators();
-  console.log("Bundled on-chain blueprint:");
-  console.log(`  gift_card (mint):  ${giftCard.length} hex chars`);
-  console.log(`  redeem    (spend): ${redeem.length} hex chars`);
-  console.log("");
-
+  console.log(`Bundled ROSCA validator: ${getBundledValidator().length} hex chars`);
   const env = loadEnv();
   if (env.ok) {
-    console.log("Environment ready.");
-    console.log("Run a transaction:");
-    console.log("  npx tsx src/cli.ts create <tokenName> <lovelace>");
-    console.log("  npx tsx src/cli.ts redeem <createTxHash>");
+    console.log("Environment ready. Commands: create-group | contribute | payout | abort | show");
   } else {
     console.log("To submit transactions, set the following (see .env.example):");
     for (const key of env.missing) console.log(`  - ${key}`);
@@ -40,84 +36,135 @@ function printStatus(): void {
 
 function requireEnv() {
   if (!hasBundledBlueprint()) {
-    throw new Error(
-      "No blueprint bundled. Build on-chain first: " +
-        "just -f ../on-chain/Justfile build",
-    );
+    throw new Error("No blueprint bundled. Build on-chain first: just build-on-chain");
   }
   const env = loadEnv();
   if (!env.ok) {
     throw new Error(
-      `Missing required configuration: ${env.missing.join(", ")}. ` +
-        "See .env.example.",
+      `Missing required configuration: ${env.missing.join(", ")}. See .env.example.`,
     );
   }
   return env.env;
 }
 
-async function create(tokenName: string, lovelace: string): Promise<void> {
+async function setup() {
   const env = requireEnv();
-  const { contract, wallet, provider } = await createGiftCardContractFromEnv({ env });
-
-  // On a local devnet, top the wallet up from the faucet so a fresh wallet has
-  // funds + collateral. Amount is in ADA. No-op (and not needed) on Blockfrost.
+  const { contract, wallet, provider } = await createRoscaContractFromEnv({ env });
   const address = await wallet.getChangeAddress();
-  const topped = await topupOnDevnet(provider, address, "10000"); // 10,000 ADA
+  const topped = await topupOnDevnet(provider, address, "10000");
   if (topped) console.log(`Funded ${address.slice(0, 20)}… from the devnet faucet.`);
-
-  const built = await contract.createGiftCard(tokenName, { lovelace: BigInt(lovelace) });
-  await built.sign(); // the wallet signs
-  await built.submit();
-  const { txHash } = built;
-
-  console.log(`Gift card "${tokenName}" created.`);
-  console.log(`  tx: ${txHash}`);
-  console.log("Once it is confirmed on chain, redeem it with:");
-  console.log(`  npx tsx src/cli.ts redeem ${txHash}`);
+  return { contract, wallet, address };
 }
 
-async function redeem(createTxHash: string): Promise<void> {
-  const env = requireEnv();
-  const { contract } = await createGiftCardContractFromEnv({ env });
-
-  const giftCardUtxo = await contract.getGiftCardUtxo(createTxHash);
-  if (giftCardUtxo === undefined) {
-    throw new Error(
-      `No gift-card UTxO (output with an inline datum) found in tx ${createTxHash}.`,
-    );
+async function groupUtxoOrThrow(
+  contract: Awaited<ReturnType<typeof setup>>["contract"],
+  groupTxHash: string,
+) {
+  const utxo = await contract.getGroupUtxo(groupTxHash);
+  if (utxo === undefined) {
+    throw new Error(`No group UTxO (inline datum) found in tx ${groupTxHash}.`);
   }
-
-  const built = await contract.redeemGiftCard(giftCardUtxo);
-  await built.sign();
-  await built.submit();
-  const { txHash } = built;
-
-  console.log("Gift card redeemed; assets released to your wallet.");
-  console.log(`  tx: ${txHash}`);
+  return utxo;
 }
 
 async function main(): Promise<void> {
   const [command, ...args] = process.argv.slice(2);
-
   switch (command) {
     case undefined:
     case "status":
       printStatus();
       break;
-    case "create":
-      if (args.length < 2) {
-        throw new Error("usage: create <tokenName> <lovelace>");
+    case "create-group": {
+      const [contribution, roundMinutes, ...members] = args;
+      if (!contribution || !roundMinutes || members.length < 2) {
+        throw new Error(
+          "usage: create-group <contributionLovelace> <roundMinutes> <memberAddress...>",
+        );
       }
-      await create(args[0]!, args[1]!);
+      const { contract } = await setup();
+      const { built, seed, address } = await contract.createGroup({
+        memberAddresses: members,
+        contribution: BigInt(contribution),
+        roundLengthMs: BigInt(roundMinutes) * 60_000n,
+        startTimeMs: BigInt(Date.now()),
+      });
+      await built.sign();
+      await built.submit();
+      console.log("Arisan group created.");
+      console.log(`  tx:      ${built.txHash}`);
+      console.log(`  seed:    ${seed.txHash} ${seed.outputIndex}`);
+      console.log(`  address: ${address}`);
       break;
-    case "redeem":
-      if (args.length < 1) {
-        throw new Error("usage: redeem <createTxHash>");
+    }
+    case "contribute": {
+      const [seedTxHash, seedIndex, groupTxHash, memberIndex] = args;
+      if (!seedTxHash || !seedIndex || !groupTxHash || !memberIndex) {
+        throw new Error(
+          "usage: contribute <seedTxHash> <seedIndex> <groupTxHash> <memberIndex>",
+        );
       }
-      await redeem(args[0]!);
+      const { contract, address } = await setup();
+      const seed: SeedUtxo = { txHash: seedTxHash, outputIndex: Number(seedIndex) };
+      const built = await contract.contribute({
+        groupUtxo: await groupUtxoOrThrow(contract, groupTxHash),
+        seed,
+        memberIndex: Number(memberIndex),
+        signerPkh: resolvePaymentKeyHash(address),
+      });
+      await built.sign();
+      await built.submit();
+      console.log(`Contribution submitted. tx: ${built.txHash}`);
       break;
+    }
+    case "payout": {
+      const [seedTxHash, seedIndex, groupTxHash, recipientAddress] = args;
+      if (!seedTxHash || !seedIndex || !groupTxHash || !recipientAddress) {
+        throw new Error(
+          "usage: payout <seedTxHash> <seedIndex> <groupTxHash> <recipientAddress>",
+        );
+      }
+      const { contract } = await setup();
+      const built = await contract.payout({
+        groupUtxo: await groupUtxoOrThrow(contract, groupTxHash),
+        seed: { txHash: seedTxHash, outputIndex: Number(seedIndex) },
+        recipientAddress,
+      });
+      await built.sign();
+      await built.submit();
+      console.log(`Payout submitted. tx: ${built.txHash}`);
+      break;
+    }
+    case "abort": {
+      const [seedTxHash, seedIndex, groupTxHash, memberIndex, memberAddress] = args;
+      if (!seedTxHash || !seedIndex || !groupTxHash || !memberIndex || !memberAddress) {
+        throw new Error(
+          "usage: abort <seedTxHash> <seedIndex> <groupTxHash> <memberIndex> <memberAddress>",
+        );
+      }
+      const { contract } = await setup();
+      const built = await contract.abort({
+        groupUtxo: await groupUtxoOrThrow(contract, groupTxHash),
+        seed: { txHash: seedTxHash, outputIndex: Number(seedIndex) },
+        memberIndex: Number(memberIndex),
+        memberAddress,
+      });
+      await built.sign();
+      await built.submit();
+      console.log(`Abort reclaim submitted. tx: ${built.txHash}`);
+      break;
+    }
+    case "show": {
+      const [groupTxHash] = args;
+      if (!groupTxHash) throw new Error("usage: show <groupTxHash>");
+      const { contract } = await setup();
+      const datum = parseGroupDatum(await groupUtxoOrThrow(contract, groupTxHash));
+      console.log(JSON.stringify(datum, (_, v) => (typeof v === "bigint" ? v.toString() : v), 2));
+      break;
+    }
     default:
-      throw new Error(`Unknown command "${command}". Use: status | create | redeem`);
+      throw new Error(
+        `Unknown command "${command}". Use: status | create-group | contribute | payout | abort | show`,
+      );
   }
 }
 

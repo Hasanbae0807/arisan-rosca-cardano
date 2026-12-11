@@ -1,79 +1,68 @@
 import {
   applyParamsToScript,
-  builtinByteString,
   BuiltinByteString,
   BuiltTx,
+  ConStr,
   deserializeDatum,
-  Integer,
+  guard,
   IFetcher,
   ISubmitter,
+  Integer,
   List,
+  mBool,
   mConStr0,
   mConStr1,
-  mint,
+  mConStr2,
   NetworkInput,
   output,
   outputReference,
+  resolvePaymentKeyHash,
   resolveScriptHash,
   spend,
-  stringToHex,
   TxBuilder,
   TxWallet,
   UTxO,
+  validity,
 } from "@meshsdk/core";
 
 import { bundledBlueprint } from "./blueprint.generated.js";
 
-// Core, framework-agnostic bindings for the GiftCard contract. This module has
-// no Node-only dependencies (no `fs`), so it is safe to import in a browser
-// frontend as well as a backend. The on-chain blueprint is bundled in at build
-// time from ../blueprint/plutus.json (see scripts/bundle-blueprint.mjs), so the
-// contract always knows its validators — consumers never supply them.
+// Core, framework-agnostic bindings for the Arisan ROSCA contract (see
+// spec/ROSCA-DESIGN.md). No Node-only dependencies, so a browser frontend can
+// import this too. The blueprint is bundled at build time from
+// ../blueprint/plutus.json (scripts/bundle-blueprint.mjs).
 
-/** Plutus language version the on-chain validators are compiled to. */
 export const LANGUAGE_VERSION = "V3" as const;
 
-/**
- * Shape of the CIP-57 blueprint produced by the on-chain `aiken build`. Only
- * the fields this library reads are named; the index signatures tolerate the
- * many other fields a real plutus.json carries (preamble, redeemer, datum, …).
- */
+/** Lovelace kept in the group UTxO alongside the pool (covers min-ADA). */
+export const GROUP_MIN_ADA = 2_000_000n;
+
 export type Blueprint = {
   validators: { title: string; compiledCode: string; [key: string]: unknown }[];
   [key: string]: unknown;
 };
 
-/** The two compiled validators the GiftCard flow needs. */
-export type GiftCardValidators = {
-  /** Compiled code of the `gift_card` minting policy. */
-  giftCard: string;
-  /** Compiled code of the `redeem` spending validator. */
-  redeem: string;
-};
-
-/** A reference to the seed UTxO that parameterises a gift card. */
+/** A reference to the seed UTxO that parameterises one ROSCA group. */
 export type SeedUtxo = {
   txHash: string;
   outputIndex: number;
 };
 
-/**
- * The parameterised scripts and derived identifiers for a single gift card.
- * Useful on a frontend to display the policy id / script address without
- * building a transaction.
- */
-export type GiftCardScripts = {
-  giftCardScript: string;
-  policyId: string;
-  redeemScript: string;
-  redeemAddress: string;
-  /** The full asset unit (policy id + hex token name) of the gift-card token. */
-  unit: string;
+/** Group state, mirroring the on-chain `GroupDatum`. Times are POSIX ms. */
+export type GroupDatum = {
+  /** Payment key hashes (hex) in rotation order; round r pays members[r]. */
+  members: string[];
+  /** Lovelace each member contributes per round. */
+  contribution: bigint;
+  /** Round length in milliseconds. */
+  roundLength: bigint;
+  /** POSIX time (ms) at which round 0 opens. */
+  startTime: bigint;
+  currentRound: number;
+  paid: boolean[];
+  received: boolean[];
 };
 
-// Aiken prefixes validator titles with their module name, e.g.
-// "giftcard.gift_card.mint". We match on the "<validator>.<purpose>" suffix so
-// the lookup is independent of the module (file) name.
 export function findValidator(blueprint: Blueprint, suffix: string): string {
   const validator = blueprint.validators.find(
     (v) => v.title === suffix || v.title.endsWith(`.${suffix}`),
@@ -87,214 +76,310 @@ export function findValidator(blueprint: Blueprint, suffix: string): string {
   return validator.compiledCode;
 }
 
-/** Pull the gift_card (mint) and redeem (spend) validators out of a blueprint. */
-export function getGiftCardValidators(blueprint: Blueprint): GiftCardValidators {
-  return {
-    giftCard: findValidator(blueprint, "gift_card.mint"),
-    redeem: findValidator(blueprint, "redeem.spend"),
-  };
-}
-
-/** The blueprint inlined at build time, or null if none was bundled. */
 export { bundledBlueprint };
 
-/** Whether a blueprint was bundled into this build. */
 export function hasBundledBlueprint(): boolean {
   return bundledBlueprint !== null;
 }
 
-/**
- * The GiftCard validators bundled at build time. Throws if none was bundled —
- * build the on-chain component and run the off-chain `just build`, or pass
- * `validators` to the contract explicitly.
- */
-export function getBundledValidators(): GiftCardValidators {
+/** The compiled ROSCA spend validator bundled at build time. */
+export function getBundledValidator(): string {
   if (bundledBlueprint === null) {
     throw new Error(
       "No blueprint was bundled into this build. Build the on-chain component " +
         "(its `just build` writes ../blueprint/plutus.json), then run the " +
-        "off-chain `just build`; or pass `validators` to GiftCardContract.",
+        "off-chain `just build`.",
     );
   }
-  return getGiftCardValidators(bundledBlueprint);
+  return findValidator(bundledBlueprint, "rosca.spend");
 }
 
-/**
- * Where the contract reads the chain and sends transactions. Every Mesh
- * provider (BlockfrostProvider, YaciProvider, ...) is both.
- */
-export type GiftCardProvider = IFetcher & ISubmitter;
+export type RoscaProvider = IFetcher & ISubmitter;
 
-/**
- * The lovelace and assets to lock in a gift card, by unit (policy id + hex
- * asset name); amounts are bigint, e.g. `{ lovelace: 5_000_000n }`.
- */
-export type GiftValue = { lovelace?: bigint } & Record<string, bigint>;
-
-export type GiftCardContractInput = {
-  /**
-   * Reads chain state (UTxOs, protocol parameters, cost models) and submits.
-   * Give a MeshWallet the same provider object: its UTxO reads are cached for
-   * 10 s, and a submit through this provider clears that cache.
-   */
-  provider: GiftCardProvider;
-  /**
-   * The network transactions are built for: "preview", "preprod", "mainnet",
-   * or a devnet's `customNetwork(...)`. Every address is checked against it.
-   */
+export type RoscaContractInput = {
+  provider: RoscaProvider;
   network: NetworkInput;
-  /**
-   * The wallet that pays, gets the change, and signs: a MeshWallet (backend)
-   * or a CIP-30 wallet API (frontend).
-   */
   wallet: TxWallet;
 };
 
-export class GiftCardContract {
-  private readonly provider: GiftCardProvider;
+/** Encode a GroupDatum as Plutus data for an inline datum. */
+export function datumToData(datum: GroupDatum) {
+  return mConStr0([
+    datum.members,
+    datum.contribution,
+    datum.roundLength,
+    datum.startTime,
+    BigInt(datum.currentRound),
+    datum.paid.map((flag) => mBool(flag)),
+    datum.received.map((flag) => mBool(flag)),
+  ]);
+}
+
+/** Decode the inline datum of a group UTxO. */
+export function parseGroupDatum(utxo: UTxO): GroupDatum {
+  if (!utxo.output.plutusData) throw new Error("UTxO has no inline datum");
+  const fields = deserializeDatum<ConStr>(utxo.output.plutusData).fields;
+  const members = (fields[0] as List).list.map(
+    (item) => (item as BuiltinByteString).bytes,
+  );
+  const flags = (index: number) =>
+    (fields[index] as List).list.map(
+      (item) => (item as ConStr).constructor === 1,
+    );
+  return {
+    members,
+    contribution: BigInt((fields[1] as Integer).int),
+    roundLength: BigInt((fields[2] as Integer).int),
+    startTime: BigInt((fields[3] as Integer).int),
+    currentRound: Number((fields[4] as Integer).int),
+    paid: flags(5),
+    received: flags(6),
+  };
+}
+
+export function lovelaceOf(utxo: UTxO): bigint {
+  const entry = utxo.output.amount.find((a) => a.unit === "lovelace");
+  return entry ? BigInt(entry.quantity) : 0n;
+}
+
+export class RoscaContract {
+  private readonly provider: RoscaProvider;
   private readonly wallet: TxWallet;
   private readonly builder: TxBuilder;
-  private readonly giftCardCompiledCode: string;
-  private readonly redeemCompiledCode: string;
+  private readonly compiledCode: string;
 
-  constructor(input: GiftCardContractInput) {
+  constructor(input: RoscaContractInput) {
     this.provider = input.provider;
     this.wallet = input.wallet;
-    // One builder builds every transaction. It reads protocol parameters and
-    // cost models from the provider, and works out the scripts' execution
-    // units with Mesh's local evaluator: no provider evaluation endpoint needed.
-    this.builder = new TxBuilder({ network: input.network, provider: input.provider });
-    const validators = getBundledValidators();
-    this.giftCardCompiledCode = validators.giftCard;
-    this.redeemCompiledCode = validators.redeem;
+    this.builder = new TxBuilder({
+      network: input.network,
+      provider: input.provider,
+    });
+    this.compiledCode = getBundledValidator();
   }
 
-  /** Apply the (token name, seed UTxO) parameters to the one-shot mint policy. */
-  private giftCardCbor(
-    tokenNameHex: string,
-    utxoTxHash: string,
-    utxoTxId: number,
-  ): string {
-    return applyParamsToScript(
-      this.giftCardCompiledCode,
-      [builtinByteString(tokenNameHex), outputReference(utxoTxHash, utxoTxId)],
+  /** Parameterised script + address for the group seeded by `seed`. Pure. */
+  getGroupScript(seed: SeedUtxo): {
+    script: string;
+    scriptHash: string;
+    address: string;
+  } {
+    const script = applyParamsToScript(
+      this.compiledCode,
+      [outputReference(seed.txHash, seed.outputIndex)],
       "JSON",
     );
-  }
-
-  /** Apply the (token name, policy id) parameters to the redeem spend script. */
-  private redeemCbor(tokenNameHex: string, policyId: string): string {
-    return applyParamsToScript(this.redeemCompiledCode, [tokenNameHex, policyId]);
-  }
-
-  /**
-   * Derive the parameterised scripts, policy id, and redeem address for a gift
-   * card seeded by `seedUtxo`. Pure: no wallet or network access, so it is safe
-   * to call from a frontend to preview an address.
-   */
-  getScripts(tokenName: string, seedUtxo: SeedUtxo): GiftCardScripts {
-    const tokenNameHex = stringToHex(tokenName);
-    const giftCardScript = this.giftCardCbor(
-      tokenNameHex,
-      seedUtxo.txHash,
-      seedUtxo.outputIndex,
-    );
-    const policyId = resolveScriptHash(giftCardScript, LANGUAGE_VERSION);
-    const redeemScript = this.redeemCbor(tokenNameHex, policyId);
     return {
-      giftCardScript,
-      policyId,
-      redeemScript,
-      redeemAddress: this.builder.scriptAddress({
-        code: redeemScript,
+      script,
+      scriptHash: resolveScriptHash(script, LANGUAGE_VERSION),
+      address: this.builder.scriptAddress({
+        code: script,
         version: LANGUAGE_VERSION,
       }),
-      unit: policyId + tokenNameHex,
     };
   }
 
   /**
-   * Build a transaction that mints a unique gift-card token and locks
-   * `giftValue` at the redeem script address. Returns the built, UNSIGNED
-   * transaction: `await built.sign()` then `await built.submit()` (the wallet
-   * signs), or hand `built.tx` to your own signer.
+   * Create a group: lock GROUP_MIN_ADA at the group script address with the
+   * initial datum. Members are given as addresses (payment key hashes are
+   * derived); rotation order is the list order. Returns the built tx and the
+   * seed that identifies the group for every later action.
    */
-  createGiftCard = async (
-    tokenName: string,
-    giftValue: GiftValue,
-  ): Promise<BuiltTx> => {
-    // The one-shot policy is parameterised by a UTxO the transaction spends,
-    // so the token can never be minted again: take one of the wallet's.
+  createGroup = async (params: {
+    memberAddresses: string[];
+    contribution: bigint;
+    roundLengthMs: bigint;
+    startTimeMs: bigint;
+  }): Promise<{ built: BuiltTx; seed: SeedUtxo; address: string }> => {
     const { utxos } = await this.builder.readPayer(this.wallet);
     const seed = utxos[0];
     if (seed === undefined) throw new Error("No UTxOs found in wallet");
-    const tokenNameHex = stringToHex(tokenName);
-    const { giftCardScript, redeemAddress, unit } = this.getScripts(tokenName, seed);
-
-    return this.builder.build(
+    const { address } = this.getGroupScript(seed);
+    const datum: GroupDatum = {
+      members: params.memberAddresses.map((a) => resolvePaymentKeyHash(a)),
+      contribution: params.contribution,
+      roundLength: params.roundLengthMs,
+      startTime: params.startTimeMs,
+      currentRound: 0,
+      paid: params.memberAddresses.map(() => false),
+      received: params.memberAddresses.map(() => false),
+    };
+    const built = await this.builder.build(
       [
+        // Spend the seed so this group script instance is one-shot.
         spend.pubKey({ utxo: seed, label: "seed" }),
-        mint.plutus({
-          script: { code: giftCardScript, version: LANGUAGE_VERSION },
-          redeemer: { data: mConStr0([]) },
-          assets: { [tokenNameHex]: 1n },
-        }),
         output({
-          address: redeemAddress,
-          value: { ...giftValue, [unit]: 1n },
-          // The redeem side re-derives the scripts from this datum.
-          datum: {
-            type: "inline",
-            data: [seed.txHash, seed.outputIndex, tokenNameHex],
-          },
-          label: "giftCard",
+          address,
+          value: { lovelace: GROUP_MIN_ADA },
+          datum: { type: "inline", data: datumToData(datum) },
+          label: "group",
         }),
       ],
       { payer: this.wallet },
     );
+    return {
+      built,
+      seed: { txHash: seed.txHash, outputIndex: seed.outputIndex },
+      address,
+    };
   };
 
   /**
-   * Build a transaction that burns a gift-card token and releases the locked
-   * assets to the wallet. `giftCardUtxo` is the UTxO sitting at the redeem
-   * script address (see `getGiftCardUtxo`). Returns the built, UNSIGNED
-   * transaction, as `createGiftCard` does.
+   * Contribute member `memberIndex`'s share for the current round. The
+   * signing wallet must belong to a member (self-pay or cover contribution);
+   * `signerPkh` is that member's payment key hash.
    */
-  redeemGiftCard = async (giftCardUtxo: UTxO): Promise<BuiltTx> => {
-    const inlineDatum = deserializeDatum<List>(
-      giftCardUtxo.output.plutusData!,
-    ).list;
-    const paramTxHash = (inlineDatum[0] as BuiltinByteString).bytes;
-    const paramTxId = Number((inlineDatum[1] as Integer).int);
-    const tokenNameHex = (inlineDatum[2] as BuiltinByteString).bytes;
-
-    const giftCardScript = this.giftCardCbor(tokenNameHex, paramTxHash, paramTxId);
-    const policyId = resolveScriptHash(giftCardScript, LANGUAGE_VERSION);
-    const redeemScript = this.redeemCbor(tokenNameHex, policyId);
-
+  contribute = async (params: {
+    groupUtxo: UTxO;
+    seed: SeedUtxo;
+    memberIndex: number;
+    signerPkh: string;
+  }): Promise<BuiltTx> => {
+    const datum = parseGroupDatum(params.groupUtxo);
+    const { script, address } = this.getGroupScript(params.seed);
+    const roundStart =
+      datum.startTime + BigInt(datum.currentRound) * datum.roundLength;
+    const roundEnd = roundStart + datum.roundLength;
+    const nextDatum: GroupDatum = {
+      ...datum,
+      paid: datum.paid.map((flag, i) =>
+        i === params.memberIndex ? true : flag,
+      ),
+    };
     return this.builder.build(
       [
         spend.plutus({
-          utxo: giftCardUtxo,
-          script: { code: redeemScript, version: LANGUAGE_VERSION },
-          redeemer: { data: "" },
-          label: "giftCard",
+          utxo: params.groupUtxo,
+          script: { code: script, version: LANGUAGE_VERSION },
+          redeemer: { data: mConStr0([BigInt(params.memberIndex)]) },
+          label: "group",
         }),
-        mint.plutus({
-          script: { code: giftCardScript, version: LANGUAGE_VERSION },
-          redeemer: { data: mConStr1([]) },
-          assets: { [tokenNameHex]: -1n },
+        output({
+          address,
+          value: { lovelace: lovelaceOf(params.groupUtxo) + datum.contribution },
+          datum: { type: "inline", data: datumToData(nextDatum) },
+          label: "group",
         }),
+        guard.pubKey({ keyHash: params.signerPkh }),
+        validity({ from: Number(roundStart), until: Number(roundEnd) }),
       ],
       { payer: this.wallet },
     );
   };
 
   /**
-   * Find the gift-card UTxO produced by a `createGiftCard` transaction: the
-   * output carrying an inline datum (the one locked at the redeem address).
+   * Pay the pool to this round's recipient. Anyone may trigger it once every
+   * member has contributed. `recipientAddress` must belong to the recipient.
    */
-  getGiftCardUtxo = async (txHash: string): Promise<UTxO | undefined> => {
+  payout = async (params: {
+    groupUtxo: UTxO;
+    seed: SeedUtxo;
+    recipientAddress: string;
+  }): Promise<BuiltTx> => {
+    const datum = parseGroupDatum(params.groupUtxo);
+    const recipient = datum.members[datum.currentRound];
+    if (resolvePaymentKeyHash(params.recipientAddress) !== recipient) {
+      throw new Error("recipientAddress does not belong to this round's recipient");
+    }
+    const { script, address } = this.getGroupScript(params.seed);
+    const pool = BigInt(datum.members.length) * datum.contribution;
+    const inputLovelace = lovelaceOf(params.groupUtxo);
+    const isFinalRound = datum.currentRound + 1 === datum.members.length;
+    const parts = [
+      spend.plutus({
+        utxo: params.groupUtxo,
+        script: { code: script, version: LANGUAGE_VERSION },
+        redeemer: { data: mConStr1([]) },
+        label: "group",
+      }),
+      output({
+        address: params.recipientAddress,
+        // Final round: the min-ADA rides along and the group closes.
+        value: { lovelace: isFinalRound ? inputLovelace : pool },
+        label: "payout",
+      }),
+    ];
+    if (!isFinalRound) {
+      const nextDatum: GroupDatum = {
+        ...datum,
+        currentRound: datum.currentRound + 1,
+        paid: datum.paid.map(() => false),
+        received: datum.received.map((flag, i) =>
+          i === datum.currentRound ? true : flag,
+        ),
+      };
+      parts.push(
+        output({
+          address,
+          value: { lovelace: inputLovelace - pool },
+          datum: { type: "inline", data: datumToData(nextDatum) },
+          label: "group",
+        }),
+      );
+    }
+    return this.builder.build(parts, { payer: this.wallet });
+  };
+
+  /**
+   * Abort reclaim: after round 0's deadline, member `memberIndex` takes
+   * their contribution back. The last contributor out closes the group.
+   */
+  abort = async (params: {
+    groupUtxo: UTxO;
+    seed: SeedUtxo;
+    memberIndex: number;
+    memberAddress: string;
+  }): Promise<BuiltTx> => {
+    const datum = parseGroupDatum(params.groupUtxo);
+    const member = datum.members[params.memberIndex];
+    if (resolvePaymentKeyHash(params.memberAddress) !== member) {
+      throw new Error("memberAddress does not belong to memberIndex");
+    }
+    const { script, address } = this.getGroupScript(params.seed);
+    const roundEnd = datum.startTime + datum.roundLength;
+    const inputLovelace = lovelaceOf(params.groupUtxo);
+    const nextPaid = datum.paid.map((flag, i) =>
+      i === params.memberIndex ? false : flag,
+    );
+    const closesGroup = nextPaid.every((flag) => !flag);
+    const parts = [
+      spend.plutus({
+        utxo: params.groupUtxo,
+        script: { code: script, version: LANGUAGE_VERSION },
+        redeemer: { data: mConStr2([BigInt(params.memberIndex)]) },
+        label: "group",
+      }),
+      output({
+        address: params.memberAddress,
+        value: {
+          lovelace: closesGroup ? inputLovelace : datum.contribution,
+        },
+        label: "reclaim",
+      }),
+      guard.pubKey({ keyHash: member! }),
+      validity({
+        from: Number(roundEnd),
+        until: Date.now() + 6 * 60 * 60 * 1000,
+      }),
+    ];
+    if (!closesGroup) {
+      parts.push(
+        output({
+          address,
+          value: { lovelace: inputLovelace - datum.contribution },
+          datum: {
+            type: "inline",
+            data: datumToData({ ...datum, paid: nextPaid }),
+          },
+          label: "group",
+        }),
+      );
+    }
+    return this.builder.build(parts, { payer: this.wallet });
+  };
+
+  /** The group UTxO produced by a transaction (output with inline datum). */
+  getGroupUtxo = async (txHash: string): Promise<UTxO | undefined> => {
     const utxos = await this.provider.fetchUTxOs(txHash);
     return utxos.find((u) => u.output.plutusData !== undefined);
   };
