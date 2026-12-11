@@ -18,7 +18,8 @@ early and disappear, and the organizer cannot run off with the pot.
 
 - **Group**: created once with fixed parameters — member list (N payment key
   hashes), contribution amount per round (lovelace, ADA-only for v1), round
-  length (slots), start slot, and recipient order (the member list order;
+  length (milliseconds), start time (POSIX ms — the unit of a transaction
+  validity interval), and recipient order (the member list order;
   optionally shuffled with a commit-reveal at creation in v2).
 - **Rounds**: exactly N rounds. Round `r` (0-indexed) has a contribution
   window `[start + r*round_length, start + (r+1)*round_length)`. The
@@ -39,8 +40,8 @@ One UTxO at the group script address carries the full state:
 pub type GroupDatum {
   members: List<ByteArray>,        // payment key hashes, rotation order
   contribution: Int,               // lovelace per member per round
-  round_length: Int,               // slots per round
-  start_slot: Int,                 // slot round 0 opens
+  round_length: Int,               // milliseconds per round
+  start_time: Int,                 // POSIX ms at which round 0 opens
   current_round: Int,              // 0 .. N-1
   paid: List<Bool>,                // per-member flag for current_round
   received: List<Bool>,            // per-member flag: pool already taken
@@ -69,8 +70,9 @@ frontend can read group state from the chain alone.
   pool amount. On the final round there is no continuing output.
 - `Abort` — escape hatch before the first payout only: if round 0 never
   completes by its deadline, each contributor can reclaim exactly their own
-  contribution (flag cleared, value decreased accordingly). This prevents
-  funds being locked forever by a group that never starts.
+  contribution (flag cleared, value decreased accordingly); the last
+  contributor out closes the group and takes the min-ADA with the reclaim.
+  This prevents funds being locked forever by a group that never starts.
 
 ## Late / defaulting members
 
